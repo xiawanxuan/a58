@@ -1,0 +1,118 @@
+
+# ======================================
+# 晶圆检测弱监督分割训练超参数配置
+# ======================================
+
+# 基础训练配置
+train:
+  epochs: 200
+  batch_size: 8
+  num_workers: 4
+  seed: 42
+  device: "auto"
+  save_dir: "./checkpoints"
+  log_interval: 10
+  save_interval: 20
+  val_interval: 5
+
+# 优化器配置
+optimizer:
+  type: "AdamW"
+  lr: 0.0001
+  weight_decay: 0.0001
+  betas: [0.9, 0.999]
+
+# 学习率调度器
+scheduler:
+  type: "CosineAnnealingLR"
+  T_max: 200
+  eta_min: 0.000001
+
+# 数据集配置
+dataset:
+  root_dir: "./datasets/wafer"
+  image_size: [512, 512]
+  num_classes: 1
+  train_ratio: 0.7
+  val_ratio: 0.2
+  test_ratio: 0.1
+  normalize:
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+
+# 模型配置
+model:
+  name: "UNet"
+  in_channels: 3
+  out_channels: 1
+  init_features: 64
+  dropout_rate: 0.1
+  pretrained: false
+
+# 弱监督损失配置
+loss:
+  name: "WeakSupLoss"
+  # 图像级分类损失权重
+  cls_weight: 1.0
+  # 伪标签分割损失权重
+  seg_weight: 0.5
+  # 正则化损失权重 (促进掩码稀疏性)
+  reg_weight: 0.1
+  # CAM 生成阈值
+  cam_threshold: 0.5
+  # 伪标签置信度阈值
+  pseudo_threshold: 0.7
+  # 是否使用擦除策略
+  use_erasing: true
+  erasing_prob: 0.5
+
+# 数据增强配置
+augmentation:
+  # 基础几何增强
+  horizontal_flip_prob: 0.5
+  vertical_flip_prob: 0.5
+  rotation_range: [-30, 30]
+  random_crop_prob: 0.3
+  crop_scale_range: [0.7, 1.0]
+  
+  # 弱监督噪声增强
+  use_weak_aug: true
+  # 高斯噪声
+  gaussian_noise_prob: 0.4
+  gaussian_std: [0.01, 0.05]
+  # 椒盐噪声
+  salt_pepper_prob: 0.3
+  salt_pepper_amount: [0.001, 0.01]
+  # 斑点噪声 (模拟脏点)
+  speckle_noise_prob: 0.3
+  speckle_std: [0.05, 0.2]
+  # 划痕模拟
+  scratch_prob: 0.4
+  scratch_count: [1, 5]
+  scratch_thickness: [1, 3]
+  # 光照变化
+  brightness_range: [0.8, 1.2]
+  contrast_range: [0.8, 1.2]
+  # 模糊
+  blur_prob: 0.3
+  blur_kernel: [3, 5]
+
+# 推理配置
+inference:
+  checkpoint_path: "./checkpoints/best_model.pth"
+  output_dir: "./outputs"
+  mask_threshold: 0.5
+  min_area: 10
+  batch_size: 16
+
+# 评估配置
+evaluation:
+  iou_threshold: 0.5
+  report_path: "./outputs/evaluation_report.json"
+
+# FastAPI 服务配置
+api:
+  host: "0.0.0.0"
+  port: 8000
+  model_path: "./checkpoints/best_model.pth"
+  enable_cors: true
