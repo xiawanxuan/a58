@@ -17,6 +17,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.unet import build_unet
+from data.augment import (
+    letterbox_resize_image, letterbox_resize_mask, letterbox_normalize_to_tensor
+)
 
 
 def load_config(config_path: str) -> dict:
@@ -84,11 +87,10 @@ class WaferEvalDataset(Dataset):
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         original_h, original_w = img_rgb.shape[:2]
 
-        resized = cv2.resize(img_rgb, (self.img_size[1], self.img_size[0]),
-                             interpolation=cv2.INTER_LINEAR)
-        normalized = resized.astype(np.float32) / 255.0
-        normalized = (normalized - self.mean) / self.std
-        tensor = torch.from_numpy(normalized).permute(2, 0, 1).float()
+        resized, meta = letterbox_resize_image(
+            img_rgb, self.img_size, border_pad=8
+        )
+        tensor = letterbox_normalize_to_tensor(resized, self.mean, self.std)
 
         gt_mask = self._load_mask(filename, (original_h, original_w))
 
@@ -98,7 +100,8 @@ class WaferEvalDataset(Dataset):
             'filepath': img_path,
             'label': int(label),
             'original_size': (original_h, original_w),
-            'gt_mask': gt_mask if gt_mask is not None else np.zeros((original_h, original_w), dtype=np.uint8)
+            'gt_mask': gt_mask if gt_mask is not None else np.zeros((original_h, original_w), dtype=np.uint8),
+            'letterbox_meta': meta
         }
 
 
@@ -201,18 +204,33 @@ def evaluate_dataset(
             labels = batch['label']
             original_sizes = batch['original_size']
             gt_masks = batch['gt_mask']
+            letterbox_metas = batch['letterbox_meta']
 
             outputs = model(images)
             seg_probs = outputs['seg_pred']
             cls_probs = outputs['cls_pred']
 
             for i in range(images.size(0)):
-                mask_prob = seg_probs[i, 0].cpu().numpy()
-                mask_bin = (mask_prob >= threshold).astype(np.uint8)
+                mask_prob_aligned = seg_probs[i, 0].cpu().numpy()
+                mask_bin_aligned = (mask_prob_aligned >= threshold).astype(np.uint8)
 
-                orig_h, orig_w = original_sizes[i]
-                pred_resized = cv2.resize(
-                    mask_bin, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
+                meta = letterbox_metas[i]
+                if isinstance(meta, list):
+                    meta = {
+                        'original_size': tuple(int(x) for x in meta[0]),
+                        'padded_size': tuple(int(x) for x in meta[1]),
+                        'target_size': tuple(int(x) for x in meta[2]),
+                        'scale': float(meta[3]),
+                        'pre_border': int(meta[4]),
+                        'pad_top': int(meta[5]),
+                        'pad_bottom': int(meta[6]),
+                        'pad_left': int(meta[7]),
+                        'pad_right': int(meta[8]),
+                    }
+
+                pred_resized = letterbox_resize_mask(
+                    mask_bin_aligned, meta, interpolation=cv2.INTER_NEAREST,
+                    binarize=True, threshold=0.5
                 )
 
                 gt = gt_masks[i].numpy().astype(np.uint8)

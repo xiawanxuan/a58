@@ -19,6 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.unet import build_unet
 from utils.visualize import visualize_defects
+from data.augment import (
+    letterbox_resize_image, letterbox_resize_mask, letterbox_normalize_to_tensor
+)
 
 
 def load_config(config_path: str) -> dict:
@@ -76,12 +79,10 @@ class ImageFolderDataset(Dataset):
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         original_h, original_w = img_rgb.shape[:2]
 
-        resized = cv2.resize(img_rgb, (self.img_size[1], self.img_size[0]),
-                             interpolation=cv2.INTER_LINEAR)
-
-        normalized = resized.astype(np.float32) / 255.0
-        normalized = (normalized - self.mean) / self.std
-        tensor = torch.from_numpy(normalized).permute(2, 0, 1).float()
+        resized, meta = letterbox_resize_image(
+            img_rgb, self.img_size, border_pad=8
+        )
+        tensor = letterbox_normalize_to_tensor(resized, self.mean, self.std)
 
         original_img = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
 
@@ -90,7 +91,8 @@ class ImageFolderDataset(Dataset):
             'filename': path.name,
             'filepath': str(path),
             'original_size': (original_h, original_w),
-            'original_img': original_img
+            'original_img': original_img,
+            'letterbox_meta': meta
         }
 
 
@@ -275,15 +277,39 @@ def run_batch_inference(
             original_sizes = batch['original_size']
             original_imgs = batch['original_img']
             filepaths = batch['filepath']
+            letterbox_metas = batch['letterbox_meta']
 
             outputs = model(images)
             seg_probs = outputs['seg_pred']
             cls_probs = outputs['cls_pred']
 
             for i in range(images.size(0)):
-                mask_prob = seg_probs[i, 0].cpu().numpy()
-                mask_bin = (mask_prob >= threshold).astype(np.uint8)
+                mask_prob_aligned = seg_probs[i, 0].cpu().numpy()
+                mask_bin_aligned = (mask_prob_aligned >= threshold).astype(np.uint8)
                 cls_score = float(cls_probs[i].item())
+
+                meta = letterbox_metas[i]
+                if isinstance(meta, list):
+                    meta = {
+                        'original_size': tuple(int(x) for x in meta[0]),
+                        'padded_size': tuple(int(x) for x in meta[1]),
+                        'target_size': tuple(int(x) for x in meta[2]),
+                        'scale': float(meta[3]),
+                        'pre_border': int(meta[4]),
+                        'pad_top': int(meta[5]),
+                        'pad_bottom': int(meta[6]),
+                        'pad_left': int(meta[7]),
+                        'pad_right': int(meta[8]),
+                    }
+
+                mask_bin = letterbox_resize_mask(
+                    mask_bin_aligned, meta, interpolation=cv2.INTER_NEAREST,
+                    binarize=True, threshold=0.5
+                )
+                mask_prob = letterbox_resize_mask(
+                    mask_prob_aligned, meta, interpolation=cv2.INTER_LINEAR,
+                    binarize=False
+                )
 
                 orig_h, orig_w = original_sizes[i]
                 analysis = analyze_mask(

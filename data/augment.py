@@ -295,3 +295,183 @@ def get_val_transforms(config: dict) -> WaferTransform:
 def get_test_transforms(config: dict) -> WaferTransform:
     """获取测试集变换"""
     return WaferTransform(config, is_train=False, use_weak_augment=False)
+
+
+# ================================================================
+# 高分辨率晶圆图像适配：Letterbox 缩放 + Reflect 边缘填充
+# 解决高分辨率大图直接缩放导致边缘缺陷掩码截断丢失的问题
+# ================================================================
+
+def letterbox_resize_image(
+    image: np.ndarray,
+    target_size: Tuple[int, int],
+    border_pad: int = 8,
+    pad_mode: int = cv2.BORDER_REFLECT_101,
+    interpolation: int = cv2.INTER_LINEAR
+) -> Tuple[np.ndarray, Dict]:
+    """保持宽高比缩放 + 边缘镜像填充到目标尺寸
+
+    核心修复：
+    1) 先对原图做 border_pad 像素的 Reflect 边缘扩充，避免边缘缺陷正好在边界
+    2) 按等比例缩放（不扭曲长宽比），短边用 Reflect 镜像填充补足
+    3) 返回含 scale / padding 参数的元信息，用于后处理精确反变换
+
+    Args:
+        image: 输入图像 (H, W, C) 或 (H, W)
+        target_size: 目标尺寸 (H_target, W_target)
+        border_pad: 原图四周先扩多少像素（保护边缘缺陷不被截断）
+        pad_mode: OpenCV 填充模式，默认 REFLECT 镜像（避免黑边学习伪影）
+        interpolation: 图像插值方式
+
+    Returns:
+        (out_image, meta)
+        meta = {
+            'original_size': (H, W),
+            'padded_size': (Hp, Wp),
+            'target_size': (Ht, Wt),
+            'scale': float,           # 缩放倍数 (输出/原图)
+            'pre_border': int,        # 初始扩边像素
+            'pad_top': int, 'pad_bottom': int,
+            'pad_left': int, 'pad_right': int,  # letterbox 填充量
+        }
+    """
+    if image.ndim == 2:
+        H, W = image.shape
+    else:
+        H, W = image.shape[:2]
+    Ht, Wt = target_size
+
+    if border_pad > 0:
+        if image.ndim == 2:
+            padded = cv2.copyMakeBorder(
+                image, border_pad, border_pad,
+                border_pad, border_pad, pad_mode
+            )
+        else:
+            padded = cv2.copyMakeBorder(
+                image, border_pad, border_pad,
+                border_pad, border_pad, pad_mode
+            )
+        Hp, Wp = padded.shape[:2]
+    else:
+        padded = image
+        Hp, Wp = H, W
+
+    scale = min(Ht / Hp, Wt / Wp)
+    new_H = int(round(Hp * scale))
+    new_W = int(round(Wp * scale))
+
+    if (new_H, new_W) != (Hp, Wp):
+        resized = cv2.resize(padded, (new_W, new_H), interpolation=interpolation)
+    else:
+        resized = padded
+
+    pad_top = (Ht - new_H) // 2
+    pad_bottom = Ht - new_H - pad_top
+    pad_left = (Wt - new_W) // 2
+    pad_right = Wt - new_W - pad_left
+
+    if pad_top + pad_bottom + pad_left + pad_right > 0:
+        if resized.ndim == 2:
+            out = cv2.copyMakeBorder(
+                resized, pad_top, pad_bottom, pad_left, pad_right, pad_mode
+            )
+        else:
+            out = cv2.copyMakeBorder(
+                resized, pad_top, pad_bottom, pad_left, pad_right, pad_mode
+            )
+    else:
+        out = resized
+
+    meta = {
+        'original_size': (H, W),
+        'padded_size': (Hp, Wp),
+        'target_size': (Ht, Wt),
+        'scale': float(scale),
+        'pre_border': border_pad,
+        'pad_top': pad_top,
+        'pad_bottom': pad_bottom,
+        'pad_left': pad_left,
+        'pad_right': pad_right,
+    }
+
+    return out, meta
+
+
+def letterbox_resize_mask(
+    mask: np.ndarray,
+    meta: Dict,
+    interpolation: int = cv2.INTER_NEAREST,
+    binarize: bool = True,
+    threshold: float = 0.5
+) -> np.ndarray:
+    """将模型输出掩码反变换回原图像坐标系（裁剪 padding + 反缩放）
+
+    与 letterbox_resize_image 严格配对使用。
+
+    Args:
+        mask: 模型输出掩码 (Ht, Wt)，可以是 0/1 uint8 或 0~1 float
+        meta: letterbox_resize_image 返回的元信息字典
+        interpolation: 掩码插值（默认 INTER_NEAREST，避免边缘模糊）
+        binarize: 是否二值化
+        threshold: 二值化阈值
+
+    Returns:
+        out_mask: 与原图尺寸一致的掩码 (H, W)
+    """
+    Ht, Wt = meta['target_size']
+    pad_top, pad_bottom = meta['pad_top'], meta['pad_bottom']
+    pad_left, pad_right = meta['pad_left'], meta['pad_right']
+    scale = meta['scale']
+    pre_border = meta['pre_border']
+    H, W = meta['original_size']
+
+    H_crop = Ht - pad_top - pad_bottom
+    W_crop = Wt - pad_left - pad_right
+
+    cropped = mask[pad_top:pad_top + H_crop, pad_left:pad_left + W_crop]
+
+    Hp, Wp = meta['padded_size']
+    unscale = 1.0 / scale
+    target_Hp = int(round(H_crop * unscale))
+    target_Wp = int(round(W_crop * unscale))
+
+    if (target_Hp, target_Wp) != (cropped.shape[0], cropped.shape[1]):
+        restored_padded = cv2.resize(
+            cropped, (target_Wp, target_Hp), interpolation=interpolation
+        )
+    else:
+        restored_padded = cropped
+
+    if restored_padded.shape[:2] != (Hp, Wp):
+        restored_padded = cv2.resize(
+            restored_padded, (Wp, Hp), interpolation=interpolation
+        )
+
+    if pre_border > 0:
+        out_mask = restored_padded[pre_border:Hp - pre_border, pre_border:Wp - pre_border]
+    else:
+        out_mask = restored_padded
+
+    if out_mask.shape[:2] != (H, W):
+        out_mask = cv2.resize(out_mask, (W, H), interpolation=interpolation)
+
+    if binarize:
+        if out_mask.dtype != np.uint8 or out_mask.max() <= 1:
+            out_mask = (out_mask >= threshold).astype(np.uint8)
+        else:
+            out_mask = (out_mask >= int(threshold * 255)).astype(np.uint8)
+
+    return out_mask
+
+
+def letterbox_normalize_to_tensor(
+    image_rgb: np.ndarray,
+    mean: Tuple[float, float, float],
+    std: Tuple[float, float, float]
+) -> torch.Tensor:
+    """归一化 + 转换为 PyTorch tensor (C, H, W)，与训练保持一致"""
+    normalized = image_rgb.astype(np.float32) / 255.0
+    normalized = (normalized - np.array(mean, dtype=np.float32)) / np.array(std, dtype=np.float32)
+    tensor = torch.from_numpy(normalized).permute(2, 0, 1).float()
+    return tensor

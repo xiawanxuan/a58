@@ -21,6 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.unet import build_unet
 from utils.visualize import visualize_defects
+from data.augment import (
+    letterbox_resize_image, letterbox_resize_mask, letterbox_normalize_to_tensor
+)
 
 
 # ================ 配置与加载 ================
@@ -146,8 +149,12 @@ class ModelManager:
     def preprocess(
         self,
         image_bgr: np.ndarray
-    ) -> Tuple[torch.Tensor, Tuple[int, int]]:
-        """BGR图像预处理为模型输入张量"""
+    ) -> Tuple[torch.Tensor, Tuple[int, int], Dict]:
+        """BGR图像预处理为模型输入张量（Letterbox + Reflect边缘填充）
+
+        Returns:
+            (tensor, original_size (H,W), letterbox_meta)
+        """
         img_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
         h, w = img_rgb.shape[:2]
 
@@ -160,13 +167,12 @@ class ModelManager:
         mean = np.array(norm_cfg['mean'], dtype=np.float32)
         std = np.array(norm_cfg['std'], dtype=np.float32)
 
-        resized = cv2.resize(img_rgb, (img_size[1], img_size[0]),
-                             interpolation=cv2.INTER_LINEAR)
-        normalized = resized.astype(np.float32) / 255.0
-        normalized = (normalized - mean) / std
-        tensor = torch.from_numpy(normalized).permute(2, 0, 1).unsqueeze(0).float()
+        resized, meta = letterbox_resize_image(
+            img_rgb, img_size, border_pad=8
+        )
+        tensor = letterbox_normalize_to_tensor(resized, mean, std).unsqueeze(0)
 
-        return tensor, (h, w)
+        return tensor, (h, w), meta
 
     def analyze_mask(
         self,
@@ -229,12 +235,12 @@ class ModelManager:
         mask_threshold: Optional[float] = None,
         min_area: Optional[int] = None
     ) -> Dict:
-        """单张图像推理
+        """单张图像推理（Letterbox适配版）
 
         Returns:
             {
-                'mask_bin': np.ndarray (模型输出尺寸, 0/1),
-                'mask_prob': np.ndarray (模型输出尺寸, 0~1),
+                'mask_bin': np.ndarray (原图像素尺寸, 0/1 uint8),
+                'mask_prob': np.ndarray (原图像素尺寸, 0~1 float),
                 'analysis': Dict,
                 'cls_score': float,
                 'original_size': (H, W)
@@ -244,21 +250,30 @@ class ModelManager:
         threshold = mask_threshold if mask_threshold is not None else inf_cfg.get('mask_threshold', 0.5)
         min_defect_area = min_area if min_area is not None else inf_cfg.get('min_area', 10)
 
-        tensor, original_size = self.preprocess(image_bgr)
+        tensor, original_size, meta = self.preprocess(image_bgr)
         tensor = tensor.to(self._device, non_blocking=True)
 
         outputs = self._model(tensor)
-        seg_prob = outputs['seg_pred'][0, 0].cpu().numpy()
-        seg_bin = (seg_prob >= threshold).astype(np.uint8)
+        seg_prob_aligned = outputs['seg_pred'][0, 0].cpu().numpy()
+        seg_bin_aligned = (seg_prob_aligned >= threshold).astype(np.uint8)
         cls_score = float(outputs['cls_pred'][0].item())
 
+        mask_bin = letterbox_resize_mask(
+            seg_bin_aligned, meta, interpolation=cv2.INTER_NEAREST,
+            binarize=True, threshold=0.5
+        )
+        mask_prob = letterbox_resize_mask(
+            seg_prob_aligned, meta, interpolation=cv2.INTER_LINEAR,
+            binarize=False
+        )
+
         analysis = self.analyze_mask(
-            seg_bin, original_size, min_area=min_defect_area
+            mask_bin, original_size, min_area=min_defect_area
         )
 
         return {
-            'mask_bin': seg_bin,
-            'mask_prob': seg_prob,
+            'mask_bin': mask_bin,
+            'mask_prob': mask_prob,
             'analysis': analysis,
             'cls_score': cls_score,
             'original_size': original_size
