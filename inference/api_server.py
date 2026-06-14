@@ -21,6 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.unet import build_unet
 from utils.visualize import visualize_defects
+from utils.defect_classifier import (
+    augment_defect_list_with_classification,
+    summarize_batch_classification
+)
 from data.augment import (
     letterbox_resize_image, letterbox_resize_mask, letterbox_normalize_to_tensor
 )
@@ -51,11 +55,53 @@ class InferenceConfig(BaseModel):
     min_area: Optional[int] = None
 
 
+class DefectGeometry(BaseModel):
+    area: int
+    bbox: List[int]
+    bbox_area: int
+    perimeter: float
+    equivalent_diameter: float
+    aspect_ratio: float
+    elongatedness: float
+    extent: float
+    circularity: float
+    compactness: float
+    solidity: float
+    convexity: float
+    eccentricity: float
+
+
 class DefectInfo(BaseModel):
     area: int
     bbox: List[int]
     center: List[float]
     contour: Optional[List[List[float]]] = None
+    geometry: Optional[DefectGeometry] = None
+    defect_type: Optional[str] = None
+    defect_type_cn: Optional[str] = None
+    class_confidence: Optional[float] = None
+
+
+class PerTypeStat(BaseModel):
+    type_key: str
+    type_name: str
+    count: int
+    total_area: int
+    avg_area: float
+    max_area: int
+    min_area: int
+    area_ratio_on_wafer: float
+    area_ratio_in_defects: float
+    count_ratio: float
+
+
+class ClassificationSummary(BaseModel):
+    total_defect_count: int
+    total_defect_area: int
+    wafer_total_pixels: int
+    dominant_type: str
+    dominant_type_name: str
+    per_type: Dict[str, PerTypeStat]
 
 
 class InferenceResponse(BaseModel):
@@ -67,9 +113,21 @@ class InferenceResponse(BaseModel):
     defect_ratio: float
     num_defects: int
     defects: List[DefectInfo]
+    classification_summary: Optional[ClassificationSummary] = None
     mask_base64: Optional[str] = None
     visualization_base64: Optional[str] = None
     inference_time_ms: float
+    error_message: Optional[str] = None
+
+
+class BatchInferenceResponse(BaseModel):
+    success: bool
+    total_images: int
+    defect_images: int
+    normal_images: int
+    inference_time_ms: float
+    batch_classification_statistics: Optional[Dict] = None
+    results: List[InferenceResponse]
     error_message: Optional[str] = None
 
 
@@ -270,13 +328,16 @@ class ModelManager:
         analysis = self.analyze_mask(
             mask_bin, original_size, min_area=min_defect_area
         )
+        analysis = augment_defect_list_with_classification(analysis)
+        analysis['classification_summary']['wafer_total_pixels'] = original_size[0] * original_size[1]
 
         return {
             'mask_bin': mask_bin,
             'mask_prob': mask_prob,
             'analysis': analysis,
             'cls_score': cls_score,
-            'original_size': original_size
+            'original_size': original_size,
+            'classification_summary': analysis['classification_summary']
         }
 
 
@@ -421,6 +482,7 @@ async def infer_single_image(
             defect_ratio=analysis['defect_ratio'],
             num_defects=analysis['num_defects'],
             defects=analysis['defects'],
+            classification_summary=result.get('classification_summary'),
             mask_base64=mask_b64,
             visualization_base64=vis_b64,
             inference_time_ms=round(inference_time_ms, 2),
@@ -438,6 +500,7 @@ async def infer_single_image(
             defect_ratio=0.0,
             num_defects=0,
             defects=[],
+            classification_summary=None,
             mask_base64=None,
             visualization_base64=None,
             inference_time_ms=round(inference_time_ms, 2),
@@ -481,6 +544,7 @@ async def infer_and_visualize(
         _, img_bytes = cv2.imencode('.png', vis_img)
         img_io = io.BytesIO(img_bytes.tobytes())
 
+        cls_sum = result.get('classification_summary', {})
         return StreamingResponse(
             img_io,
             media_type="image/png",
@@ -489,7 +553,9 @@ async def infer_and_visualize(
                 "X-Classification-Score": str(result['cls_score']),
                 "X-Has-Defect": str(result['analysis']['has_defect']),
                 "X-Num-Defects": str(result['analysis']['num_defects']),
-                "X-Defect-Area": str(result['analysis']['defect_area'])
+                "X-Defect-Area": str(result['analysis']['defect_area']),
+                "X-Dominant-Defect-Type": cls_sum.get('dominant_type_name', '无缺陷'),
+                "X-Total-Defect-Count": str(cls_sum.get('total_defect_count', 0))
             }
         )
 
@@ -497,7 +563,7 @@ async def infer_and_visualize(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/infer_batch")
+@app.post("/infer_batch", response_model=BatchInferenceResponse)
 async def infer_batch(
     files: List[UploadFile] = File(..., description="多张晶圆图像"),
     mask_threshold: Optional[float] = Form(None),
@@ -506,12 +572,13 @@ async def infer_batch(
 ):
     """批量推理接口（异步模式）
 
-    返回每张图的推理结果数组
+    返回每张图的推理结果 + 全批次缺陷分类统计报表
     """
     if not model_manager.is_loaded:
         raise HTTPException(status_code=503, detail="模型尚未加载")
 
     results = []
+    per_image_for_stat = []
     overall_start = time.time()
 
     for file in files:
@@ -525,39 +592,51 @@ async def infer_batch(
 
             result = model_manager.infer_single(img, mask_threshold, min_area)
             analysis = result['analysis']
+            cls_sum = result.get('classification_summary')
             elapsed = (time.time() - start) * 1000
 
-            results.append({
-                "filename": file.filename,
-                "success": True,
-                "has_defect": analysis['has_defect'],
-                "classification_score": result['cls_score'],
-                "defect_area": analysis['defect_area'],
-                "defect_ratio": analysis['defect_ratio'],
-                "num_defects": analysis['num_defects'],
-                "defects": analysis['defects'],
-                "inference_time_ms": round(elapsed, 2)
-            })
+            per_image_for_stat.append({'classification_summary': cls_sum})
+
+            results.append(InferenceResponse(
+                success=True,
+                filename=file.filename or "unknown",
+                has_defect=analysis['has_defect'],
+                classification_score=result['cls_score'],
+                defect_area=analysis['defect_area'],
+                defect_ratio=analysis['defect_ratio'],
+                num_defects=analysis['num_defects'],
+                defects=analysis['defects'],
+                classification_summary=cls_sum,
+                inference_time_ms=round(elapsed, 2)
+            ))
         except Exception as e:
             elapsed = (time.time() - start) * 1000
-            results.append({
-                "filename": file.filename,
-                "success": False,
-                "error": str(e),
-                "inference_time_ms": round(elapsed, 2)
-            })
+            results.append(InferenceResponse(
+                success=False,
+                filename=file.filename or "unknown",
+                has_defect=False,
+                classification_score=0.0,
+                defect_area=0,
+                defect_ratio=0.0,
+                num_defects=0,
+                defects=[],
+                classification_summary=None,
+                inference_time_ms=round(elapsed, 2),
+                error_message=str(e)
+            ))
 
     total_elapsed = (time.time() - overall_start) * 1000
+    batch_cls_stat = summarize_batch_classification(per_image_for_stat)
 
-    return {
-        "total_files": len(files),
-        "success_count": sum(1 for r in results if r.get("success")),
-        "failed_count": sum(1 for r in results if not r.get("success")),
-        "defect_count": sum(1 for r in results if r.get("has_defect")),
-        "total_time_ms": round(total_elapsed, 2),
-        "avg_time_ms": round(total_elapsed / max(len(results), 1), 2),
-        "results": results
-    }
+    return BatchInferenceResponse(
+        success=True,
+        total_images=len(files),
+        defect_images=sum(1 for r in results if r.has_defect and r.success),
+        normal_images=sum(1 for r in results if not r.has_defect and r.success),
+        inference_time_ms=round(total_elapsed, 2),
+        batch_classification_statistics=batch_cls_stat,
+        results=results
+    )
 
 
 # ================ 启动入口 ================

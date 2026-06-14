@@ -17,6 +17,13 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.unet import build_unet
+from utils.defect_classifier import (
+    augment_defect_list_with_classification,
+    summarize_batch_classification,
+    format_classification_report,
+    DEFECT_TYPES,
+    DEFECT_TYPE_KEYS
+)
 from data.augment import (
     letterbox_resize_image, letterbox_resize_mask, letterbox_normalize_to_tensor
 )
@@ -105,6 +112,71 @@ class WaferEvalDataset(Dataset):
         }
 
 
+def analyze_pred_mask_for_eval(
+    pred_mask: np.ndarray,
+    original_size: Tuple[int, int],
+    min_area: int = 10
+) -> Dict:
+    """评估专用掩码连通域分析（复用分割掩码解析逻辑）
+
+    Args:
+        pred_mask: 预测二值掩码 (H, W) uint8
+        original_size: 原始图像尺寸 (H, W)
+        min_area: 最小缺陷面积
+
+    Returns:
+        analyze_mask 结构化输出字典
+    """
+    h, w = original_size
+    total_pixels = h * w
+
+    mask = pred_mask
+    if mask.shape[:2] != (h, w):
+        mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+
+    defects = []
+    total_area = 0
+
+    for i in range(1, num_labels):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        x = int(stats[i, cv2.CC_STAT_LEFT])
+        y = int(stats[i, cv2.CC_STAT_TOP])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        cx = float(centroids[i][0])
+        cy = float(centroids[i][1])
+
+        component_mask = (labels == i).astype(np.uint8)
+        contours, _ = cv2.findContours(
+            component_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        contour = None
+        if contours:
+            contour = contours[0].reshape(-1, 2).tolist()
+
+        defects.append({
+            'area': area,
+            'bbox': [x, y, bw, bh],
+            'center': [cx, cy],
+            'contour': contour
+        })
+        total_area += area
+
+    return {
+        'has_defect': len(defects) > 0,
+        'defect_area': total_area,
+        'defect_ratio': total_area / max(total_pixels, 1),
+        'num_defects': len(defects),
+        'defects': defects
+    }
+
+
 def calculate_iou(pred_mask: np.ndarray, gt_mask: np.ndarray) -> float:
     """计算单个样本的 IoU"""
     intersection = np.logical_and(pred_mask, gt_mask).sum()
@@ -183,6 +255,7 @@ def evaluate_dataset(
     print(f"[评估] 样本数: {len(dataset)}")
 
     per_image_results = []
+    per_image_for_stat = []
     all_ious = []
     all_dices = []
     all_precisions = []
@@ -190,12 +263,16 @@ def evaluate_dataset(
     all_cls_preds = []
     all_cls_labels = []
 
+    per_type_ious = {k: [] for k in DEFECT_TYPE_KEYS}
+
     total_tp = 0
     total_fp = 0
     total_fn = 0
     total_tn = 0
 
     start_time = time.time()
+    inf_cfg = config.get('inference', {})
+    eval_min_area = inf_cfg.get('min_area', 10)
 
     with torch.no_grad():
         for batch in tqdm(loader, desc='评估进度', ncols=100):
@@ -258,6 +335,26 @@ def evaluate_dataset(
                 else:
                     total_tn += 1
 
+                orig_h, orig_w = original_sizes[i]
+                pred_analysis = analyze_pred_mask_for_eval(
+                    pred_resized, (orig_h, orig_w), min_area=eval_min_area
+                )
+                pred_analysis = augment_defect_list_with_classification(pred_analysis)
+                pred_analysis['classification_summary']['wafer_total_pixels'] = orig_h * orig_w
+                per_image_for_stat.append({
+                    'classification_summary': pred_analysis['classification_summary']
+                })
+
+                for d in pred_analysis['defects']:
+                    dtype = d.get('defect_type', 'UNKNOWN')
+                    if dtype in per_type_ious:
+                        x, y, bw, bh = d['bbox']
+                        d_pred_crop = pred_resized[y:y + bh, x:x + bw]
+                        d_gt_crop = gt[y:y + bh, x:x + bw]
+                        if d_pred_crop.size > 0 and (d_pred_crop.sum() > 0 or d_gt_crop.sum() > 0):
+                            d_iou = calculate_iou(d_pred_crop, d_gt_crop)
+                            per_type_ious[dtype].append(float(d_iou))
+
                 if save_per_image:
                     per_image_results.append({
                         'filename': filenames[i],
@@ -269,7 +366,8 @@ def evaluate_dataset(
                         'precision': float(precision),
                         'recall': float(recall),
                         'pred_defect_area': int(pred_resized.sum()),
-                        'gt_defect_area': int(gt.sum())
+                        'gt_defect_area': int(gt.sum()),
+                        'classification_summary': pred_analysis['classification_summary']
                     })
 
     total_time = time.time() - start_time
@@ -293,6 +391,34 @@ def evaluate_dataset(
     cls_precision = total_tp / max(total_tp + total_fp, 1)
     cls_recall = total_tp / max(total_tp + total_fn, 1)
     cls_f1 = 2 * cls_precision * cls_recall / max(cls_precision + cls_recall, 1e-8)
+
+    batch_cls_stat = summarize_batch_classification(per_image_for_stat)
+
+    per_type_iou_summary = {}
+    for k in DEFECT_TYPE_KEYS:
+        ious = per_type_ious.get(k, [])
+        if len(ious) > 0:
+            per_type_iou_summary[k] = {
+                'type_name': DEFECT_TYPES[k]['name_cn'],
+                'defect_count': len(ious),
+                'mIoU': float(np.mean(ious)),
+                'IoU_std': float(np.std(ious)),
+                'min_IoU': float(np.min(ious)),
+                'max_IoU': float(np.max(ious)),
+                'pass_rate@0.5': float((np.array(ious) >= 0.5).mean()),
+                'pass_rate@0.75': float((np.array(ious) >= 0.75).mean()),
+            }
+        else:
+            per_type_iou_summary[k] = {
+                'type_name': DEFECT_TYPES[k]['name_cn'],
+                'defect_count': 0,
+                'mIoU': 0.0,
+                'IoU_std': 0.0,
+                'min_IoU': 0.0,
+                'max_IoU': 0.0,
+                'pass_rate@0.5': 0.0,
+                'pass_rate@0.75': 0.0,
+            }
 
     metrics = {
         'summary': {
@@ -327,6 +453,10 @@ def evaluate_dataset(
             'FP': int(total_fp),
             'FN': int(total_fn),
             'TN': int(total_tn)
+        },
+        'defect_classification': {
+            'batch_statistics': batch_cls_stat,
+            'per_type_IoU': per_type_iou_summary
         }
     }
 
@@ -341,6 +471,21 @@ def evaluate_dataset(
         with open(report_path, 'w', encoding='utf-8') as f:
             json.dump(metrics, f, indent=2, ensure_ascii=False)
         print(f"\n[评估] 报告已保存: {report_path}")
+
+        cls_report_path = out_path / 'defect_classification_report.txt'
+        with open(cls_report_path, 'w', encoding='utf-8') as f:
+            f.write(format_classification_report(batch_cls_stat))
+            f.write("\n\n--- 按缺陷类型分割IoU统计 ---\n")
+            f.write(f"  {'类型(中)':<10} {'缺陷数':>8} {'mIoU':>8} {'IoU@0.5%':>10} {'IoU@0.75%':>10}\n")
+            f.write("-" * 60 + "\n")
+            for k, info in per_type_iou_summary.items():
+                if info['defect_count'] > 0:
+                    f.write(
+                        f"  {info['type_name']:<10} {info['defect_count']:>8d} "
+                        f"{info['mIoU']:>8.4f} {info['pass_rate@0.5']*100:>9.2f}% "
+                        f"{info['pass_rate@0.75']*100:>9.2f}%\n"
+                    )
+        print(f"[评估] 缺陷分类报告: {cls_report_path}")
 
     print("\n" + "=" * 60)
     print("  评估结果")
@@ -364,6 +509,19 @@ def evaluate_dataset(
     print(f"    Recall:    {metrics['classification']['Recall']:.4f}")
     print(f"    F1:        {metrics['classification']['F1']:.4f}")
     print(f"    TP/FP/FN/TN: {total_tp}/{total_fp}/{total_fn}/{total_tn}")
+    print("-" * 60)
+    print(format_classification_report(batch_cls_stat))
+    print()
+    print("  [按类型分割IoU统计]")
+    print(f"  {'类型(中)':<10} {'缺陷数':>8} {'mIoU':>8} {'IoU≥0.5':>10} {'IoU≥0.75':>10}")
+    print("  " + "-" * 56)
+    for k, info in per_type_iou_summary.items():
+        if info['defect_count'] > 0:
+            print(
+                f"  {info['type_name']:<10} {info['defect_count']:>8d} "
+                f"{info['mIoU']:>8.4f} {info['pass_rate@0.5']*100:>9.2f}% "
+                f"{info['pass_rate@0.75']*100:>9.2f}%"
+            )
     print("=" * 60)
 
     return metrics

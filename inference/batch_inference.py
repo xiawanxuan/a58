@@ -19,6 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from models.unet import build_unet
 from utils.visualize import visualize_defects
+from utils.defect_classifier import (
+    augment_defect_list_with_classification,
+    summarize_batch_classification,
+    format_classification_report
+)
 from data.augment import (
     letterbox_resize_image, letterbox_resize_mask, letterbox_normalize_to_tensor
 )
@@ -315,6 +320,8 @@ def run_batch_inference(
                 analysis = analyze_mask(
                     mask_bin, (orig_h, orig_w), min_area=min_defect_area
                 )
+                analysis = augment_defect_list_with_classification(analysis)
+                analysis['classification_summary']['wafer_total_pixels'] = orig_h * orig_w
 
                 result = {
                     'filename': filenames[i],
@@ -324,7 +331,8 @@ def run_batch_inference(
                     'defect_area': analysis['defect_area'],
                     'defect_ratio': analysis['defect_ratio'],
                     'num_defects': analysis['num_defects'],
-                    'defects': analysis['defects']
+                    'defects': analysis['defects'],
+                    'classification_summary': analysis['classification_summary']
                 }
                 all_results.append(result)
 
@@ -341,6 +349,8 @@ def run_batch_inference(
     total_time = time.time() - start_time
     avg_time = total_time / max(len(all_results), 1)
 
+    batch_classification = summarize_batch_classification(all_results)
+
     report = {
         'summary': {
             'total_images': len(all_results),
@@ -354,6 +364,7 @@ def run_batch_inference(
                 'min_area': min_defect_area
             }
         },
+        'batch_classification_statistics': batch_classification,
         'results': all_results
     }
 
@@ -361,13 +372,20 @@ def run_batch_inference(
     with open(report_path, 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
+    cls_report_path = out_path / 'classification_report.txt'
+    with open(cls_report_path, 'w', encoding='utf-8') as f:
+        f.write(format_classification_report(batch_classification))
+
     print(f"\n[完成] 推理结束!")
     print(f"  图像总数: {len(all_results)}")
     print(f"  有缺陷: {report['summary']['defect_images']}")
     print(f"  无缺陷: {report['summary']['normal_images']}")
     print(f"  总耗时: {total_time:.2f}s, 单张: {avg_time:.3f}s")
+    print()
+    print(format_classification_report(batch_classification))
     print(f"  结果已保存至: {output_dir}")
-    print(f"  报告: {report_path}")
+    print(f"  综合报告: {report_path}")
+    print(f"  分类统计报告: {cls_report_path}")
 
     return all_results
 
